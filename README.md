@@ -84,11 +84,11 @@ The tools are `search_restaurants`, `get_menu`, `add_to_cart`, `remove_from_cart
    git push -u origin main
    ```
 
-3. In Render, create a **Blueprint** from the repository. `render.yaml` provisions the Docker service and a persistent SQLite disk at `/data`.
-4. Set `OPENAI_API_KEY` in Render's environment for Genie chat. `OPENAI_MODEL` and `OPENAI_BASE_URL` can be adjusted for the chosen compatible model provider.
+3. In Render, create a **Blueprint** from the repository. `render.yaml` provisions a free Python web service (no paid Docker instance or persistent disk).
+4. Optionally add `OPENAI_API_KEY` in Render's environment to enable Genie chat. `OPENAI_MODEL` and `OPENAI_BASE_URL` can be adjusted for the chosen compatible model provider.
 5. Verify `/health`, `/docs`, the web UI, and `/mcp` using a fresh `/api/eval/token` token.
 
-The local SQLite database is suitable for a small demo and one service instance; it is not intended for horizontal scaling. For multiple app instances, replace SQLite with PostgreSQL and use a shared, centrally managed token/session store.
+The free Render service uses SQLite on ephemeral storage at `/tmp/twiggy.db`. Free instances spin down after inactivity, and their local files are discarded on spin-down, restart, or redeploy. The app will reseed the catalogue on the next startup, but user accounts, carts, and orders will be lost. Render free services can also take about a minute to wake after inactivity. This setup is for a demo, not durable production data. For persistence or multiple instances, use PostgreSQL and a shared, centrally managed token/session store.
 
 ## Safety and ordering behavior
 

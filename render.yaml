@@ -1,17 +1,13 @@
 services:
   - type: web
     name: twiggy-genie
-    runtime: docker
-    plan: starter
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
-    disk:
-      name: twiggy-data
-      mountPath: /data
-      sizeGB: 1
     envVars:
       - key: DATABASE_PATH
-        value: /data/twiggy.db
-      - key: OPENAI_API_KEY
-        sync: false
+        value: /tmp/twiggy.db
       - key: OPENAI_MODEL
         value: gpt-4o-mini
