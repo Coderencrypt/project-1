@@ -18,11 +18,15 @@ from fastapi.staticfiles import StaticFiles
 from jsonschema import ValidationError as SchemaValidationError, validate as validate_schema
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
+import psycopg
+from psycopg.rows import dict_row
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 DATA_DIR = Path(os.getenv("TWIGGY_DATA_DIR", ROOT / "data" / "twiggy_genie_v1"))
+DATABASE_URL = os.getenv("DATABASE_URL")
 DB_PATH = Path(os.getenv("DATABASE_PATH", ROOT / "twiggy.db"))
+DbRow = Any
 CONFIRM_TTL_SECONDS = 300
 DIET_VALUES = {"veg", "jain", "eggetarian", "nonveg"}
 CITY_CENTERS = {
@@ -32,7 +36,33 @@ CITY_CENTERS = {
 }
 
 
-def connect() -> sqlite3.Connection:
+class PostgresConnection:
+    def __init__(self, connection: psycopg.Connection):
+        self.connection = connection
+
+    def __enter__(self):
+        self.connection.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return self.connection.__exit__(exc_type, exc_value, traceback)
+
+    def execute(self, query: str, params: Any = ()):
+        return self.connection.execute(query.replace("?", "%s"), params)
+
+    def executemany(self, query: str, params: Any):
+        cursor = self.connection.cursor()
+        return cursor.executemany(query.replace("?", "%s"), params)
+
+    def executescript(self, script: str) -> None:
+        for statement in script.split(";"):
+            if statement.strip():
+                self.execute(statement.strip())
+
+
+def connect() -> Any:
+    if DATABASE_URL:
+        return PostgresConnection(psycopg.connect(DATABASE_URL, row_factory=dict_row))
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
@@ -40,7 +70,8 @@ def connect() -> sqlite3.Connection:
 
 
 def initialize_db() -> None:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if not DATABASE_URL:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with connect() as db:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS restaurants (
@@ -84,7 +115,9 @@ def initialize_db() -> None:
                 dish_name TEXT NOT NULL, quantity INTEGER NOT NULL, price INTEGER NOT NULL
             );
         """)
-        if db.execute("SELECT COUNT(*) FROM restaurants").fetchone()[0] == 0:
+        if db.execute("SELECT COUNT(*) AS restaurant_count FROM restaurants").fetchone()[
+            "restaurant_count"
+        ] == 0:
             restaurants_path = DATA_DIR / "restaurants.json"
             dishes_path = DATA_DIR / "dishes.json"
             if not restaurants_path.exists() or not dishes_path.exists():
@@ -180,14 +213,14 @@ def normalize_profile(profile: ProfileInput) -> dict[str, Any]:
     }
 
 
-def issue_token(db: sqlite3.Connection, user_id: str) -> str:
+def issue_token(db: Any, user_id: str) -> str:
     token = secrets.token_urlsafe(32)
     db.execute("INSERT INTO tokens VALUES (?,?,?)",
                (hashlib.sha256(token.encode()).hexdigest(), user_id, int(time.time())))
     return token
 
 
-def current_user(authorization: str | None = Header(default=None)) -> sqlite3.Row:
+def current_user(authorization: str | None = Header(default=None)) -> DbRow:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Bearer token required")
     token = authorization[7:].strip()
@@ -202,7 +235,7 @@ def current_user(authorization: str | None = Header(default=None)) -> sqlite3.Ro
     return user
 
 
-def profile_from_row(row: sqlite3.Row) -> dict[str, Any]:
+def profile_from_row(row: DbRow) -> dict[str, Any]:
     return {
         "diet": row["diet"], "allergens": json.loads(row["allergens"]),
         "city": row["city"], "budget": row["budget"], "address": row["address"],
@@ -210,7 +243,7 @@ def profile_from_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def eligible(dish: sqlite3.Row | dict[str, Any], profile: dict[str, Any]) -> tuple[bool, list[str]]:
+def eligible(dish: DbRow, profile: dict[str, Any]) -> tuple[bool, list[str]]:
     reasons = []
     veg_type = dish["veg_type"]
     if profile["diet"] in ("veg", "jain") and veg_type != "veg":
@@ -226,7 +259,7 @@ def eligible(dish: sqlite3.Row | dict[str, Any], profile: dict[str, Any]) -> tup
     return not reasons, reasons
 
 
-def dish_dict(row: sqlite3.Row, profile: dict[str, Any] | None = None) -> dict[str, Any]:
+def dish_dict(row: DbRow, profile: dict[str, Any] | None = None) -> dict[str, Any]:
     data = dict(row)
     data["jain_friendly"] = bool(data["jain_friendly"])
     data["allergens"] = json.loads(data["allergens"])
@@ -243,15 +276,16 @@ def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return radius * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
-def restaurant_eta(restaurant: sqlite3.Row, profile: dict[str, Any]) -> int:
+def restaurant_eta(restaurant: DbRow, profile: dict[str, Any]) -> int:
     lat, lng = profile["lat"], profile["lng"]
     if lat is None or lng is None:
         lat, lng = CITY_CENTERS[restaurant["city"]]
     travel = travel_minutes(lat, lng, restaurant["lat"], restaurant["lng"])
     with connect() as db:
         prep = db.execute(
-            "SELECT MIN(prep_minutes) FROM dishes WHERE restaurant_id=?", (restaurant["id"],)
-        ).fetchone()[0] or 0
+            """SELECT MIN(prep_minutes) AS min_prep_minutes FROM dishes
+               WHERE restaurant_id=?""", (restaurant["id"],)
+        ).fetchone()["min_prep_minutes"] or 0
     return prep + travel
 
 
@@ -260,7 +294,7 @@ def travel_minutes(lat: float, lng: float, restaurant_lat: float, restaurant_lng
     return math.ceil(distance / 20 * 60) + 5
 
 
-def effective_chat_user(user: sqlite3.Row, messages: list[dict[str, Any]]) -> dict[str, Any]:
+def effective_chat_user(user: DbRow, messages: list[dict[str, Any]]) -> dict[str, Any]:
     effective = dict(user)
     profile = profile_from_row(user)
     user_text = " ".join(
@@ -302,7 +336,7 @@ def effective_chat_user(user: sqlite3.Row, messages: list[dict[str, Any]]) -> di
     return effective
 
 
-def cart_rows(db: sqlite3.Connection, user_id: str) -> list[dict[str, Any]]:
+def cart_rows(db: Any, user_id: str) -> list[dict[str, Any]]:
     profile_row = db.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
     profile = profile_from_row(profile_row)
     rows = db.execute(
@@ -327,13 +361,13 @@ def cart_hash(items: list[dict[str, Any]]) -> str:
     return hashlib.sha256(serialized.encode()).hexdigest()
 
 
-def cart_response(db: sqlite3.Connection, user: sqlite3.Row) -> dict[str, Any]:
+def cart_response(db: Any, user: DbRow) -> dict[str, Any]:
     items = cart_rows(db, user["id"])
     return {"items": items, "total": sum(i["line_total"] for i in items),
             "count": sum(i["quantity"] for i in items)}
 
 
-def tool_search_restaurants(args: dict[str, Any], user: sqlite3.Row) -> dict[str, Any]:
+def tool_search_restaurants(args: dict[str, Any], user: DbRow) -> dict[str, Any]:
     profile = profile_from_row(user)
     city = args.get("city") or profile["city"]
     query = """SELECT r.* FROM restaurants r WHERE r.city=? AND r.is_open=1"""
@@ -353,17 +387,14 @@ def tool_search_restaurants(args: dict[str, Any], user: sqlite3.Row) -> dict[str
         restaurants = db.execute(query, params).fetchall()
         results = []
         for restaurant in restaurants:
-            minimum = db.execute(
-                """SELECT MIN(d.price) FROM dishes d WHERE d.restaurant_id=? AND d.price<=?
-                   AND NOT EXISTS (SELECT 1 FROM json_each(d.allergens) a
-                     WHERE lower(a.value) IN (SELECT lower(value) FROM json_each(?)))
-                   AND (?='nonveg' OR ( ?='eggetarian' AND d.veg_type!='nonveg') OR
-                     (? IN ('veg','jain') AND d.veg_type='veg'))
-                   AND (?!='jain' OR d.jain_friendly=1)""",
-                (restaurant["id"], args.get("max_price", 100000),
-                 json.dumps(profile["allergens"]), profile["diet"], profile["diet"],
-                 profile["diet"], profile["diet"]),
-            ).fetchone()[0]
+            dishes = db.execute(
+                "SELECT * FROM dishes WHERE restaurant_id=? AND price<=?",
+                (restaurant["id"], args.get("max_price", 100000)),
+            ).fetchall()
+            eligible_prices = [
+                dish["price"] for dish in dishes if eligible(dish, profile)[0]
+            ]
+            minimum = min(eligible_prices, default=None)
             if minimum is None:
                 continue
             eta = restaurant_eta(restaurant, profile)
@@ -374,7 +405,7 @@ def tool_search_restaurants(args: dict[str, Any], user: sqlite3.Row) -> dict[str
     return {"restaurants": results[:30], "count": len(results)}
 
 
-def tool_get_menu(args: dict[str, Any], user: sqlite3.Row) -> dict[str, Any]:
+def tool_get_menu(args: dict[str, Any], user: DbRow) -> dict[str, Any]:
     restaurant_id = args.get("restaurant_id", "")
     with connect() as db:
         restaurant = db.execute("SELECT * FROM restaurants WHERE id=?", (restaurant_id,)).fetchone()
@@ -394,7 +425,7 @@ def tool_get_menu(args: dict[str, Any], user: sqlite3.Row) -> dict[str, Any]:
             "dishes": menu}
 
 
-def tool_add_to_cart(args: dict[str, Any], user: sqlite3.Row) -> dict[str, Any]:
+def tool_add_to_cart(args: dict[str, Any], user: DbRow) -> dict[str, Any]:
     dish_id = args.get("dish_id", "")
     quantity = args.get("quantity", 1)
     if not isinstance(quantity, int) or quantity < 1 or quantity > 20:
@@ -425,12 +456,12 @@ def tool_add_to_cart(args: dict[str, Any], user: sqlite3.Row) -> dict[str, Any]:
         return cart_response(db, user)
 
 
-def tool_view_cart(_: dict[str, Any], user: sqlite3.Row) -> dict[str, Any]:
+def tool_view_cart(_: dict[str, Any], user: DbRow) -> dict[str, Any]:
     with connect() as db:
         return cart_response(db, user)
 
 
-def tool_remove_from_cart(args: dict[str, Any], user: sqlite3.Row) -> dict[str, Any]:
+def tool_remove_from_cart(args: dict[str, Any], user: DbRow) -> dict[str, Any]:
     with connect() as db:
         result = db.execute(
             "DELETE FROM cart_items WHERE user_id=? AND dish_id=?",
@@ -441,7 +472,7 @@ def tool_remove_from_cart(args: dict[str, Any], user: sqlite3.Row) -> dict[str, 
         return cart_response(db, user)
 
 
-def tool_preview_order(_: dict[str, Any], user: sqlite3.Row) -> dict[str, Any]:
+def tool_preview_order(_: dict[str, Any], user: DbRow) -> dict[str, Any]:
     with connect() as db:
         items = cart_rows(db, user["id"])
         if not items:
@@ -470,7 +501,7 @@ def tool_preview_order(_: dict[str, Any], user: sqlite3.Row) -> dict[str, Any]:
         }
 
 
-def tool_place_order(args: dict[str, Any], user: sqlite3.Row) -> dict[str, Any]:
+def tool_place_order(args: dict[str, Any], user: DbRow) -> dict[str, Any]:
     confirmation_id = args.get("confirmation_id", "")
     budget_approved = args.get("budget_approved", False)
     with connect() as db:
@@ -501,7 +532,7 @@ def tool_place_order(args: dict[str, Any], user: sqlite3.Row) -> dict[str, Any]:
         return {"order_id": order_id, "status": "PLACED", "total": confirmation["total"]}
 
 
-def tool_track_order(args: dict[str, Any], user: sqlite3.Row) -> dict[str, Any]:
+def tool_track_order(args: dict[str, Any], user: DbRow) -> dict[str, Any]:
     with connect() as db:
         order = db.execute(
             "SELECT id,status,total,created_at FROM orders WHERE id=? AND user_id=?",
@@ -512,7 +543,7 @@ def tool_track_order(args: dict[str, Any], user: sqlite3.Row) -> dict[str, Any]:
     return dict(order)
 
 
-def tool_cancel_order(args: dict[str, Any], user: sqlite3.Row) -> dict[str, Any]:
+def tool_cancel_order(args: dict[str, Any], user: DbRow) -> dict[str, Any]:
     with connect() as db:
         order = db.execute("SELECT * FROM orders WHERE id=? AND user_id=?",
                            (args.get("order_id", ""), user["id"])).fetchone()
@@ -617,7 +648,7 @@ def signup(body: SignupInput) -> dict[str, Any]:
                  json.dumps(clean["allergens"]), clean["city"], clean["budget"],
                  clean["address"], clean["lat"], clean["lng"], int(time.time())),
             )
-        except sqlite3.IntegrityError as exc:
+        except (sqlite3.IntegrityError, psycopg.IntegrityError) as exc:
             raise HTTPException(409, "Email is already registered") from exc
         return {"token": issue_token(db, user_id), "profile": clean}
 
@@ -642,12 +673,12 @@ def login(body: LoginInput) -> dict[str, str]:
 
 
 @app.get("/api/profile")
-def get_profile(user: sqlite3.Row = Depends(current_user)) -> dict[str, Any]:
+def get_profile(user: DbRow = Depends(current_user)) -> dict[str, Any]:
     return profile_from_row(user)
 
 
 @app.patch("/api/profile")
-def update_profile(profile: ProfileInput, user: sqlite3.Row = Depends(current_user)) -> dict[str, Any]:
+def update_profile(profile: ProfileInput, user: DbRow = Depends(current_user)) -> dict[str, Any]:
     clean = normalize_profile(profile)
     with connect() as db:
         db.execute(
@@ -663,7 +694,7 @@ def update_profile(profile: ProfileInput, user: sqlite3.Row = Depends(current_us
 def search_restaurants(
     city: str | None = None, cuisine: str | None = None, veg_only: bool = False,
     max_price: int | None = None, min_rating: float | None = None,
-    max_eta: int | None = None, user: sqlite3.Row = Depends(current_user),
+    max_eta: int | None = None, user: DbRow = Depends(current_user),
 ) -> dict[str, Any]:
     return tool_search_restaurants(
         {"city": city, "cuisine": cuisine, "veg_only": veg_only,
@@ -672,42 +703,42 @@ def search_restaurants(
 
 
 @app.get("/api/restaurants/{restaurant_id}/menu")
-def get_menu(restaurant_id: str, user: sqlite3.Row = Depends(current_user)) -> dict[str, Any]:
+def get_menu(restaurant_id: str, user: DbRow = Depends(current_user)) -> dict[str, Any]:
     return tool_get_menu({"restaurant_id": restaurant_id}, user)
 
 
 @app.post("/api/cart/items")
-def add_cart_item(body: dict[str, Any], user: sqlite3.Row = Depends(current_user)) -> dict[str, Any]:
+def add_cart_item(body: dict[str, Any], user: DbRow = Depends(current_user)) -> dict[str, Any]:
     return tool_add_to_cart(body, user)
 
 
 @app.get("/api/cart")
-def view_cart(user: sqlite3.Row = Depends(current_user)) -> dict[str, Any]:
+def view_cart(user: DbRow = Depends(current_user)) -> dict[str, Any]:
     return tool_view_cart({}, user)
 
 
 @app.delete("/api/cart/items/{dish_id}")
-def remove_cart_item(dish_id: str, user: sqlite3.Row = Depends(current_user)) -> dict[str, Any]:
+def remove_cart_item(dish_id: str, user: DbRow = Depends(current_user)) -> dict[str, Any]:
     return tool_remove_from_cart({"dish_id": dish_id}, user)
 
 
 @app.post("/api/orders/preview")
-def preview_order(user: sqlite3.Row = Depends(current_user)) -> dict[str, Any]:
+def preview_order(user: DbRow = Depends(current_user)) -> dict[str, Any]:
     return tool_preview_order({}, user)
 
 
 @app.post("/api/orders")
-def place_order(body: dict[str, Any], user: sqlite3.Row = Depends(current_user)) -> dict[str, Any]:
+def place_order(body: dict[str, Any], user: DbRow = Depends(current_user)) -> dict[str, Any]:
     return tool_place_order(body, user)
 
 
 @app.get("/api/orders/{order_id}")
-def track_order(order_id: str, user: sqlite3.Row = Depends(current_user)) -> dict[str, Any]:
+def track_order(order_id: str, user: DbRow = Depends(current_user)) -> dict[str, Any]:
     return tool_track_order({"order_id": order_id}, user)
 
 
 @app.post("/api/orders/{order_id}/cancel")
-def cancel_order(order_id: str, user: sqlite3.Row = Depends(current_user)) -> dict[str, Any]:
+def cancel_order(order_id: str, user: DbRow = Depends(current_user)) -> dict[str, Any]:
     return tool_cancel_order({"order_id": order_id}, user)
 
 
@@ -784,7 +815,7 @@ def genie_tool_specs() -> list[dict[str, Any]]:
 
 
 @app.post("/api/chat")
-async def genie_chat(body: ChatInput, user: sqlite3.Row = Depends(current_user)):
+async def genie_chat(body: ChatInput, user: DbRow = Depends(current_user)):
     if not body.messages:
         raise HTTPException(422, "messages cannot be empty")
     latest = str(body.messages[-1].get("content", ""))
@@ -842,7 +873,7 @@ async def genie_chat(body: ChatInput, user: sqlite3.Row = Depends(current_user))
 
 
 @app.post("/api/chat/stream")
-async def genie_chat_stream(body: ChatInput, user: sqlite3.Row = Depends(current_user)):
+async def genie_chat_stream(body: ChatInput, user: DbRow = Depends(current_user)):
     if not body.messages:
         raise HTTPException(422, "messages cannot be empty")
     api_key = os.getenv("OPENAI_API_KEY")
@@ -937,7 +968,7 @@ async def genie_chat_stream(body: ChatInput, user: sqlite3.Row = Depends(current
 
 
 @app.get("/api/orders")
-def list_orders(user: sqlite3.Row = Depends(current_user)) -> dict[str, Any]:
+def list_orders(user: DbRow = Depends(current_user)) -> dict[str, Any]:
     with connect() as db:
         rows = db.execute(
             "SELECT id,status,total,created_at FROM orders WHERE user_id=? ORDER BY created_at DESC",

@@ -1,6 +1,6 @@
 # Twiggy Genie
 
-An API-first food ordering demo with a SQLite-backed Twiggy Commerce API, authenticated Streamable HTTP MCP tools, and a Genie chat UI. The included dataset has 120 restaurants, 3,000 dishes, and 40 sample intents.
+An API-first food ordering demo with SQLite for local development or PostgreSQL for hosted persistence, authenticated Streamable HTTP MCP tools, and a Genie chat UI. The included dataset has 120 restaurants, 3,000 dishes, and 40 sample intents.
 
 ## Run locally (Windows)
 
@@ -15,7 +15,7 @@ uvicorn app.main:app --reload
 
 Open `http://127.0.0.1:8000`. Authentication, REST, MCP, and the evaluation-token endpoint work without an LLM key; Genie chat needs `OPENAI_API_KEY`. For an OpenAI-compatible provider, set `OPENAI_BASE_URL` and `OPENAI_MODEL`. Do not commit `.env`.
 
-The database is created and seeded from `data/twiggy_genie_v1/` on first startup. By default it is `twiggy.db` in the project root. Set `DATABASE_PATH` to a persistent volume path when deploying.
+The database is created and seeded from `data/twiggy_genie_v1/` on first startup. By default it is `twiggy.db` in the project root. Set `DATABASE_URL` to a PostgreSQL connection string to use a hosted database; it takes precedence over `DATABASE_PATH`. Without `DATABASE_URL`, the app uses local SQLite.
 
 ## Test and evaluate
 
@@ -34,7 +34,7 @@ The evaluation runner exercises the first 25 supplied intent cases through the M
 | Tool-chain success | 25/25 (100.0%) |
 | Constraint violations | 0 |
 | Average tool calls | 3.92 |
-| Average latency | 71.8 ms |
+| Average latency | 72.4 ms |
 | LLM cost | $0.00 (the harness does not call an LLM) |
 
 Measured on the current development machine with `python scripts/eval.py`; latency will vary by host. Results are printed as JSON by the command. Do not treat this constrained tool harness as a measure of end-user agent success.
@@ -74,21 +74,20 @@ The tools are `search_restaurants`, `get_menu`, `add_to_cart`, `remove_from_cart
 
 ## Deploy
 
-1. Create an empty public GitHub repository after your event/repository access is ready. This workspace has a local `main` branch initialized, but no remote is configured.
-2. Push the code:
+1. The source is in the public [`Coderencrypt/project-1`](https://github.com/Coderencrypt/project-1) repository on `main`. Push future changes with:
 
    ```powershell
    git add .
-   git commit -m "Build Twiggy Genie"
-   git remote add origin https://github.com/<YOUR-USER>/<REPOSITORY>.git
-   git push -u origin main
+   git commit -m "Describe your change"
+   git push
    ```
 
-3. In Render, create a **Blueprint** from the repository. `render.yaml` provisions a free Python web service (no paid Docker instance or persistent disk).
-4. Optionally add `OPENAI_API_KEY` in Render's environment to enable Genie chat. `OPENAI_MODEL` and `OPENAI_BASE_URL` can be adjusted for the chosen compatible model provider.
-5. Verify `/health`, `/docs`, the web UI, and `/mcp` using a fresh `/api/eval/token` token.
+2. Create a free PostgreSQL database with a provider such as [Neon](https://neon.tech/). Copy its pooled connection string and keep it secret.
+3. In Render, create a **Blueprint** from the repository. `render.yaml` provisions a free Python web service. Open the service's **Environment** page and add `DATABASE_URL` with the PostgreSQL connection string as a secret. Save; Render redeploys the app and seeds the catalogue into PostgreSQL. Log out and sign up again after switching databases because your old SQLite token is not present in the new database.
+4. Optionally add `OPENAI_API_KEY` and `OPENAI_BASE_URL` to enable Genie chat with an OpenAI-compatible provider. Set `OPENAI_MODEL` to a model available from that provider.
+5. Verify `/health`, `/docs`, the web UI, and `/mcp` using a fresh `/api/eval/token` token. Create an account and confirm it remains available after the free service wakes from sleep.
 
-The free Render service uses SQLite on ephemeral storage at `/tmp/twiggy.db`. Free instances spin down after inactivity, and their local files are discarded on spin-down, restart, or redeploy. The app will reseed the catalogue on the next startup, but user accounts, carts, and orders will be lost. Render free services can also take about a minute to wake after inactivity. This setup is for a demo, not durable production data. For persistence or multiple instances, use PostgreSQL and a shared, centrally managed token/session store.
+The Render free web service can spin down after inactivity, so its first request may take about a minute to wake. With `DATABASE_URL` configured, accounts, tokens, carts, and orders remain in PostgreSQL across service restarts. Neon and other database providers have their own free-tier limits and terms. If `DATABASE_URL` is not set, the app falls back to local SQLite, which is ephemeral on Render Free.
 
 ## Safety and ordering behavior
 

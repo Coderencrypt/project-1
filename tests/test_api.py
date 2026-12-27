@@ -3,7 +3,8 @@ from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
-from app.main import app, effective_chat_user
+import app.main as app_module
+from app.main import PostgresConnection, app, effective_chat_user
 
 
 def new_token(client, diet="veg", allergens=None, budget=500):
@@ -157,3 +158,45 @@ def test_chat_stream_forwards_model_tokens(monkeypatch):
         assert response.status_code == 200
         assert 'event: token\ndata: "A safe pick."' in response.text
         assert "event: done" in response.text
+
+
+def test_postgres_adapter_translates_placeholders_and_schema_statements():
+    class FakeConnection:
+        def __init__(self):
+            self.executed = []
+
+        def execute(self, query, params=()):
+            self.executed.append((query, params))
+            return self
+
+        def cursor(self):
+            return self
+
+        def executemany(self, query, params):
+            self.executed.append((query, list(params)))
+            return self
+
+    raw = FakeConnection()
+    db = PostgresConnection(raw)
+    db.execute("SELECT id FROM users WHERE id=?", ("usr_1",))
+    db.executescript("CREATE TABLE a (id TEXT); CREATE TABLE b (id TEXT);")
+
+    assert raw.executed == [
+        ("SELECT id FROM users WHERE id=%s", ("usr_1",)),
+        ("CREATE TABLE a (id TEXT)", ()),
+        ("CREATE TABLE b (id TEXT)", ()),
+    ]
+
+
+def test_connection_uses_postgres_when_database_url_is_configured(monkeypatch):
+    class FakeConnection:
+        pass
+
+    raw = FakeConnection()
+    monkeypatch.setattr("app.main.DATABASE_URL", "postgresql://example/db")
+    monkeypatch.setattr("app.main.psycopg.connect", lambda *_args, **_kwargs: raw)
+
+    db = app_module.connect()
+
+    assert isinstance(db, PostgresConnection)
+    assert db.connection is raw

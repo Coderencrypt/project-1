@@ -26,6 +26,6 @@ One FastAPI process serves the UI, commerce API, Genie, and MCP endpoint. REST a
 
 ## Deployment and known limits
 
-The Render Blueprint uses a free Python web service and SQLite at `/tmp/twiggy.db` to avoid paid compute and persistent-disk requirements. Free instances can spin down and lose local files, so users, carts, and orders are demo-only and reset after a restart or redeploy; the catalogue is reseeded at startup. Use PostgreSQL and a distributed lifecycle worker for durable or multi-instance deployments. ETA uses haversine distance and an estimated 20 km/h travel speed plus a five-minute buffer; a profile can supply latitude and longitude, otherwise the city center is used.
+The Render Blueprint uses a free Python web service. Set `DATABASE_URL` to an external PostgreSQL connection string (for example, Neon) for durable accounts, tokens, carts, and orders across Render free-instance sleeps and restarts. Without that setting, the app falls back to local SQLite, which is ephemeral on Render Free. Free web instances may sleep when idle; the external database has its own quotas and availability limits. ETA uses haversine distance and an estimated 20 km/h travel speed plus a five-minute buffer; a profile can supply latitude and longitude, otherwise the city center is used.
 
 The UI streams its tool trace and assistant output over SSE. The model provider itself must support OpenAI-compatible function/tool calling. The deterministic evaluator validates commerce/MCP safety and does not claim to evaluate LLM language quality or inference cost.
